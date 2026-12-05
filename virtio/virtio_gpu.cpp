@@ -1,5 +1,5 @@
 #include "virtio_gpu.h"
-#include "display_patch.h"
+#include "../display_patch.h"
 #include "virgl_pixel.h"
 #include <graphics/accel2d_driver3.h>
 extern void write_serial_fmt(const char *, ...);
