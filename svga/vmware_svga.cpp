@@ -1,5 +1,5 @@
 #include "vmware_svga.h"
-#include "display_patch.h"
+#include "../display_patch.h"
 
 extern "C" void *malloc(__SIZE_TYPE__);
 extern "C" void  free(void *);
