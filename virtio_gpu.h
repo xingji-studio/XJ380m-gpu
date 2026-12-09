@@ -50,7 +50,7 @@ class VirtioGpu {
     G2DStatus select_context(uint32_t id);
     G2DStatus attach_context(VirtioResource *resource);
     // FIFO/executor only: copy a pinned render resource into private 2D
-    // storage. The temporary source attachment never owns or unrefs its ID.
+    // storage. Bindings refer to live render resources through retirement.
     G2DStatus capture_image(const G2DImageSource &source, VirtioResource **resource);
     // FIFO-only handoff after the last user/fence of a private capture retires.
     bool cache_capture_target(VirtioResource *resource);
@@ -111,11 +111,18 @@ class VirtioGpu {
     }
 
   private:
+    static constexpr unsigned kCaptureSources = 4;
     VirtioTransport transport_;
+    struct CaptureSpares
+    {
+        VirtioResource *slots[4];
+    };
+
     VirtioResource *resources_{};
-    VirtioResource *capture_spare_{};
+    CaptureSpares  *capture_spares_{};
     VirtioResource *desktop_spare_{};
     bool            capture_reuse_enabled_{};
+    uint32_t        capture_sources_[kCaptureSources]{};
     void           *capset_{};
     // Both VirGL capsets use the existing VirGL context type. Keep their
     // actual host bounds separately; userspace may request a newer/shorter
@@ -136,6 +143,9 @@ class VirtioGpu {
                          bool user_command = false);
     G2DStatus       command(void *request, uint32_t bytes, bool user_command = false);
     G2DStatus       finish_start();
+    G2DStatus       bind_capture_source(uint32_t resource);
+    G2DStatus       detach_capture_source(uint32_t resource);
+    void            retire_capture_spares();
     void            retire_spare(VirtioResource *&slot);
     G2DStatus       retire_views(VirtioResource &resource);
     G2DStatus       upload_pixels(VirtioResource *resource, const G2DSurfaceView &host, const G2DRect &rect,
