@@ -366,9 +366,10 @@ G2DStatus VirtioGpu::create(const G2DSurfaceDesc &desc, bool three_dimensional, 
     entry->top_origin        = three_dimensional && (bind & (1U << 18));
     const uint64_t bytes = uint64_t(desc.width) * 4 * desc.height;
     G2DStatus status = gpu_dma_allocate(bytes, &entry->backing);
-    if (status == G2D_NO_MEMORY && desktop_spare_)
+    if (status == G2D_NO_MEMORY && (desktop_spare_ || capture_spares_))
     {
         retire_spare(desktop_spare_);
+        retire_capture_spares();
         status = healthy_ ? gpu_dma_allocate(bytes, &entry->backing) : G2D_DEVICE_LOST;
     }
     if (status != G2D_OK)
@@ -451,6 +452,43 @@ bool VirtioGpu::cache_desktop_surface(VirtioResource *resource)
     return true;
 }
 
+G2DStatus VirtioGpu::detach_capture_source(uint32_t resource)
+{
+    for (unsigned index = 0; index < kCaptureSources; ++index)
+    {
+        if (capture_sources_[index] != resource) continue;
+        ResourceCommand detach{{0x203, 0, 0, 1, 0}, resource, 0};
+        G2DStatus status = command(&detach, sizeof(detach));
+        if (status != G2D_OK) return status;
+        for (; index + 1 < kCaptureSources; ++index) capture_sources_[index] = capture_sources_[index + 1];
+        capture_sources_[index] = 0;
+        break;
+    }
+    return G2D_OK;
+}
+
+G2DStatus VirtioGpu::bind_capture_source(uint32_t resource)
+{
+    unsigned index = 0;
+    while (index < kCaptureSources && capture_sources_[index] && capture_sources_[index] != resource) ++index;
+    if (index == kCaptureSources)
+    {
+        G2DStatus status = detach_capture_source(capture_sources_[--index]);
+        if (status != G2D_OK) return status;
+    }
+    if (!capture_sources_[index])
+    {
+        ResourceCommand attach{{0x202, 0, 0, 1, 0}, resource, 0};
+        G2DStatus status = command(&attach, sizeof(attach));
+        if (status != G2D_OK) return status;
+    }
+    // Keep the most recently used bindings ahead of the eviction slot. The
+    // executor also detaches a source before its owner sends RESOURCE_UNREF.
+    for (; index > 0; --index) capture_sources_[index] = capture_sources_[index - 1];
+    capture_sources_[0] = resource;
+    return G2D_OK;
+}
+
 G2DStatus VirtioGpu::capture_image(const G2DImageSource &source, VirtioResource **resource)
 {
     if (!resource) return G2D_INVALID;
@@ -461,19 +499,26 @@ G2DStatus VirtioGpu::capture_image(const G2DImageSource &source, VirtioResource 
     if (!source.resource || (source.flags & ~G2D_IMAGE_Y_INVERTED) ||
         source.desc.stride_bytes != uint64_t(source.desc.width) * 4)
         return G2D_INVALID;
-    if (capture_spare_ && !capture_spare_->matches_layout(source.desc)) retire_spare(capture_spare_);
     const uint32_t previous = context_;
     G2DStatus status = select_context(1);
-    VirtioResource *target = capture_spare_;
-    capture_spare_ = nullptr;
+    VirtioResource *target = nullptr;
+    if (status == G2D_OK && capture_spares_)
+    {
+        for (auto &spare : capture_spares_->slots)
+        {
+            if (!spare || !spare->matches_layout(source.desc)) continue;
+            target = spare;
+            spare = nullptr;
+            break;
+        }
+    }
     if (status == G2D_OK && !target) status = create(source.desc, true, 10, &target);
-    // PRIME validation happened in the core. This binding is separate from
-    // every producer binding and is detached only after the real copy fence.
-    ResourceCommand attach{{0x202, 0, 0, 1, 0}, source.resource, 0};
+    // PRIME pins the source through the copy. The compositor binding stays
+    // private, and the window only receives the fenced copy in the target.
     bool attached = false;
     if (status == G2D_OK)
     {
-        status = command(&attach, sizeof(attach));
+        status = bind_capture_source(source.resource);
         attached = status == G2D_OK;
     }
     if (status == G2D_OK)
@@ -496,16 +541,9 @@ G2DStatus VirtioGpu::capture_image(const G2DImageSource &source, VirtioResource 
             status = execute_3d(words, sizeof(words) / sizeof(words[0]));
         }
     }
-    if (attached && healthy_ && !stopped_ && !pending_token_)
-    {
-        ResourceCommand detach{{0x203, 0, 0, 1, 0}, source.resource, 0};
-        G2DStatus detached = command(&detach, sizeof(detach));
-        if (detached != G2D_OK) status = detached;
-    }
     if (status != G2D_OK)
     {
-        // A failed copy/binding must not leave an ambiguous temporary source
-        // reference in the compositor context. Reset proof precedes cleanup.
+        // Reset proof precedes cleanup when bindings or copies are ambiguous.
         if (attached || !healthy_) stop();
         // The target has no client owner, even if a failed reset retains DMA.
         if (target) target->exposed = false;
@@ -524,12 +562,37 @@ G2DStatus VirtioGpu::capture_image(const G2DImageSource &source, VirtioResource 
 bool VirtioGpu::cache_capture_target(VirtioResource *resource)
 {
     if (!resource || !resource->capture_target || !capture_reuse_enabled_ || !healthy_ || pending_token_ ||
-        capture_spare_ || resource->backing.bytes > kCaptureSpareBytes)
+        resource->backing.bytes > kCaptureSpareBytes)
         return false;
-    // The last user has retired and the executor has observed the last fence.
-    // Context-local views stay with the texture across the next full copy.
-    capture_spare_ = resource;
+
+    if (!capture_spares_)
+    {
+        capture_spares_ = static_cast<CaptureSpares *>(malloc(sizeof(CaptureSpares)));
+        if (!capture_spares_) return false;
+        *capture_spares_ = {};
+    }
+    uint64_t available = kCaptureSpareBytes;
+    VirtioResource **slot = nullptr;
+    for (auto &spare : capture_spares_->slots)
+    {
+        if (spare) available -= spare->backing.bytes;
+        else if (!slot) slot = &spare;
+    }
+    if (!slot || resource->backing.bytes > available) return false;
+
+    // A composition can retire several captures after observing the fence.
+    // Keep their context-local views for the next full copy.
+    *slot = resource;
     return true;
+}
+
+void VirtioGpu::retire_capture_spares()
+{
+    auto *cache = capture_spares_;
+    capture_spares_ = nullptr; // release() may stop the device.
+    if (!cache) return;
+    for (auto &spare : cache->slots) retire_spare(spare);
+    free(cache);
 }
 
 void VirtioGpu::retire_spare(VirtioResource *&slot)
@@ -828,13 +891,14 @@ G2DStatus VirtioGpu::stop()
     pending_token_  = 0;
     pending_fence_  = 0;
     pending_ticket_ = {};
+    for (auto &resource : capture_sources_) resource = 0;
     free(capset_);
     capset_       = nullptr;
     capset_bytes_ = 0;
     for (auto &bounds : capset_bounds_)
         bounds = {};
-    // Reset proved idle, and neither slot has a client owner.
-    retire_spare(capture_spare_);
+    // Reset proved idle, and cached resources have no client owner.
+    retire_capture_spares();
     retire_spare(desktop_spare_);
     // Other CPU wrapper handles survive reset for release by their core/cache owner.
     // Do not reclaim even unpublished orphans here: stop may be nested inside
@@ -895,7 +959,7 @@ G2DStatus VirtioGpu::render_request(void *opaque, GfxRenderRequest *request)
             // Close can arrive before the last window reference retires. Only
             // another successful capture may start caching released textures.
             device.capture_reuse_enabled_ = false;
-            device.retire_spare(device.capture_spare_);
+            device.retire_capture_spares();
         }
         const auto stats = device.transport_.stats();
         write_serial_fmt("render virtio: context=%u requests=%llu notifications=%llu batch_groups=%llu "
@@ -1036,21 +1100,20 @@ G2DStatus VirtioGpu::render_request(void *opaque, GfxRenderRequest *request)
         break;
     }
     case GFX_RENDER_UNREF:
-    {
-        if (!request->resource) return G2D_OK;
-        ResourceCommand unref{{0x102, 0, 0, 0, 0}, request->resource, 0};
-        status = device.command(&unref, sizeof(unref), true);
-        break;
-    }
     case GFX_RENDER_DESTROY:
     {
         if (!request->resource) return G2D_OK;
-        ResourceCommand detach{{0x203, 0, 0, request->context, 0}, request->resource, 0};
-        status = device.command(&detach, sizeof(detach), true);
+        if (request->operation == GFX_RENDER_DESTROY)
+        {
+            ResourceCommand detach{{0x203, 0, 0, request->context, 0}, request->resource, 0};
+            status = device.command(&detach, sizeof(detach), true);
+            // A create may have failed before its producer context attachment.
+            if (status != G2D_OK && status != G2D_INVALID) break;
+        }
+        status = device.detach_capture_source(request->resource);
         ResourceCommand unref{{0x102, 0, 0, 0, 0}, request->resource, 0};
-        // A create may have failed before context attachment. UNREF is still
-        // required for its host resource and is the backing-retirement proof.
-        if (status == G2D_OK || status == G2D_INVALID) status = device.command(&unref, sizeof(unref), true);
+        // The core can retire the backing only after global UNREF completes.
+        if (status == G2D_OK) status = device.command(&unref, sizeof(unref), true);
         break;
     }
     case GFX_RENDER_TRANSFER:
