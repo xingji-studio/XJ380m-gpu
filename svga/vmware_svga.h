@@ -82,6 +82,9 @@ class VmwareSvga {
     {
         return stopped_;
     }
+    // Read-only admission check used by the display-mode provider. It does not
+    // change the SVGA registers or reserve a new primary surface.
+    bool supports_mode(uint32_t width, uint32_t height) const;
 
     // Helpers append whole SVGA3D packets to a caller-owned native batch.
     static uint32_t *clear_words(uint32_t *words, SvgaSurface &dst, const G2DRect &rect, G2DColor color);

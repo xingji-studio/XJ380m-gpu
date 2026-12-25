@@ -30,6 +30,10 @@ class VmwareBackend {
     {
         return transport_.height();
     }
+    bool supports_mode(uint32_t width, uint32_t height) const
+    {
+        return transport_.supports_mode(width, height);
+    }
 
   private:
     VmwareSvga        transport_;

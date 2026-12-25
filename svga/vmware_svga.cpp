@@ -227,6 +227,14 @@ G2DStatus VmwareSvga::restart(uint32_t width, uint32_t height)
     return start(pci, width, height);
 }
 
+bool VmwareSvga::supports_mode(uint32_t width, uint32_t height) const
+{
+    if (!bound_ || !io_base_ || !width || !height || width > 8192 || height > 8192 ||
+        uint64_t(width) * height > 8U * 1024 * 1024)
+        return false;
+    return width <= read(4) && height <= read(5);
+}
+
 G2DStatus VmwareSvga::enqueue(const uint32_t *words, uint32_t count)
 {
     const uint64_t start = gpu_now_ns();
