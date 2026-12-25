@@ -19,7 +19,8 @@ class VirglBackend {
     }
     G2DStatus install();
     G2DStatus install_display();
-    // Configure once during display takeover, before registration. No live modesetting yet.
+    // Configure before each display registration. Runtime callers restart the
+    // backend between generations so scanout resources are never shared.
     G2DStatus configure_display(uint32_t width, uint32_t height);
     uint32_t  display_width() const
     {
@@ -57,12 +58,18 @@ class VirglBackend {
     bool               display_partial_reported_{};
     bool               partial_upload_reported_{};
     uint64_t           partial_scanout_pixels_{};
+    uint8_t           *scaled_framebuffer_{};
+    uint64_t           scaled_framebuffer_bytes_{};
+    uint8_t           *source_framebuffer_{};
+    uint64_t           source_framebuffer_bytes_{};
     bool               format_supported(uint32_t format) const;
     G2DStatus          encode(const G2DDriverOperation *operations, uint32_t count, G2DDriverFence ticket);
     G2DStatus          scratch(uint32_t format, uint32_t width, uint32_t height, uint32_t slot = 0);
     G2DStatus          self_test();
     G2DStatus          initialize_renderer();
     G2DStatus          validate_display_copy(VirtioResource &source, VirtioResource &back);
+    G2DStatus          present_scaled(VirtioResource &source, VirtioResource &back);
+    G2DStatus          ensure_scaled_framebuffer();
     static G2DStatus   query(void *, const G2DCommand *);
     static G2DStatus   create(void *, const G2DSurfaceDesc *, void **);
     static G2DStatus   capture(void *, const G2DImageSource *, void **);

@@ -385,6 +385,74 @@ G2DStatus VirglBackend::configure_display(uint32_t width, uint32_t height)
     return G2D_OK;
 }
 
+G2DStatus VirglBackend::ensure_scaled_framebuffer()
+{
+    const uint64_t target_bytes = uint64_t(display_width_) * display_height_ * 4;
+    if (!target_bytes || target_bytes > 64U * 1024 * 1024) return G2D_UNSUPPORTED;
+    if (scaled_framebuffer_ && scaled_framebuffer_bytes_ == target_bytes) return G2D_OK;
+    auto *replacement = static_cast<uint8_t *>(malloc(target_bytes));
+    if (!replacement) return G2D_NO_MEMORY;
+    free(scaled_framebuffer_);
+    scaled_framebuffer_       = replacement;
+    scaled_framebuffer_bytes_ = target_bytes;
+    return G2D_OK;
+}
+
+G2DStatus VirglBackend::present_scaled(VirtioResource &source, VirtioResource &back)
+{
+    const uint64_t source_bytes = uint64_t(source.desc.width) * source.desc.height * 4;
+    if (!source_bytes || source_bytes > 64U * 1024 * 1024) return G2D_UNSUPPORTED;
+    if (!source_framebuffer_ || source_framebuffer_bytes_ != source_bytes)
+    {
+        auto *replacement = static_cast<uint8_t *>(malloc(source_bytes));
+        if (!replacement) return G2D_NO_MEMORY;
+        free(source_framebuffer_);
+        source_framebuffer_       = replacement;
+        source_framebuffer_bytes_ = source_bytes;
+    }
+    G2DSurfaceDesc source_desc = source.desc;
+    source_desc.stride_bytes   = uint64_t(source.desc.width) * 4;
+    G2DSurfaceView source_view{source_desc, source_framebuffer_, source_bytes, G2D_ACCESS_READ_WRITE};
+    const G2DRect source_rect{0, 0, source.desc.width, source.desc.height};
+    G2DStatus status = device_.download(&source, source_rect, source_view);
+    if (status != G2D_OK) return status;
+    status = ensure_scaled_framebuffer();
+    if (status != G2D_OK) return status;
+
+    const uint8_t *source_pixels = source_framebuffer_;
+    uint8_t       *target_pixels = scaled_framebuffer_;
+    const uint64_t source_stride = uint64_t(source.desc.width) * 4;
+    const bool     source_bgra   = source.desc.format == G2D_BGRA8888;
+    for (uint32_t y = 0; y < display_height_; ++y)
+    {
+        const uint32_t source_y = uint32_t((uint64_t(y) * source.desc.height) / display_height_);
+        const uint8_t *source_row = source_pixels + uint64_t(source_y) * source_stride;
+        uint8_t       *target_row = target_pixels + uint64_t(y) * display_width_ * 4;
+        for (uint32_t x = 0; x < display_width_; ++x)
+        {
+            const uint32_t source_x = uint32_t((uint64_t(x) * source.desc.width) / display_width_);
+            const uint8_t *pixel = source_row + uint64_t(source_x) * 4;
+            uint8_t       *output = target_row + uint64_t(x) * 4;
+            if (source_bgra)
+            {
+                output[0] = pixel[2];
+                output[1] = pixel[1];
+                output[2] = pixel[0];
+                output[3] = pixel[3];
+            }
+            else
+                memcpy(output, pixel, 4);
+        }
+    }
+    G2DSurfaceDesc target_desc{display_width_, display_height_, uint64_t(display_width_) * 4, G2D_RGBA8888,
+                               G2D_ALPHA_OPAQUE};
+    G2DSurfaceView target_view{target_desc, scaled_framebuffer_, scaled_framebuffer_bytes_, G2D_ACCESS_READ};
+    status = device_.upload(&back, target_view);
+    if (status == G2D_OK) status = device_.present(&back, 0);
+    if (status == G2D_OK) display_checked_ = true;
+    return status;
+}
+
 G2DStatus VirglBackend::present(void *context, void *object, const G2DSurfaceDesc *desc)
 {
     return present_damage(context, object, desc, nullptr);
@@ -402,8 +470,31 @@ G2DStatus VirglBackend::present_regions(void *context, void *object, const G2DSu
     auto &self = *static_cast<VirglBackend *>(context);
     if (!self.device_.healthy()) return G2D_DEVICE_LOST;
     if (!object || !desc) return G2D_INVALID;
-    if (desc->width != self.display_width_ || desc->height != self.display_height_) return G2D_UNSUPPORTED;
+    auto &source = *static_cast<VirtioResource *>(object);
+    if (source.desc.width != desc->width || source.desc.height != desc->height || source.desc.format != desc->format)
+        return G2D_INVALID;
     if (uint64_t(desc->width) * desc->height > 8U * 1024 * 1024) return G2D_UNSUPPORTED;
+    if (desc->width != self.display_width_ || desc->height != self.display_height_)
+    {
+        ContextRestore restore{self.device_, self.device_.current_context()};
+        G2DStatus selected = self.device_.select_context(2);
+        if (selected != G2D_OK) return selected;
+        VirtioResource *&back = self.scanout_[self.scanout_slot_];
+        if (!back || back->desc.width != self.display_width_ || back->desc.height != self.display_height_ ||
+            back->desc.format != G2D_RGBA8888)
+        {
+            G2DSurfaceDesc packed{self.display_width_, self.display_height_, uint64_t(self.display_width_) * 4,
+                                  G2D_RGBA8888, G2D_ALPHA_OPAQUE};
+            VirtioResource *replacement = nullptr;
+            G2DStatus status = self.device_.create(packed, true, 10 | (1U << 18), &replacement);
+            if (status != G2D_OK) return status;
+            self.device_.release(back);
+            back = replacement;
+        }
+        G2DStatus status = self.present_scaled(source, *back);
+        if (status == G2D_OK) self.scanout_slot_ ^= 1;
+        return status;
+    }
     const G2DRect full{0, 0, desc->width, desc->height};
     const auto changed = g2d_display_damage(*desc, self.display_checked_ ? regions : nullptr, count);
     // The core supplies full damage after a source switch. Both private slots
@@ -413,7 +504,6 @@ G2DStatus VirglBackend::present_regions(void *context, void *object, const G2DSu
     ContextRestore restore{self.device_, self.device_.current_context()};
     G2DStatus      selected = self.device_.select_context(2);
     if (selected != G2D_OK) return selected;
-    auto            &source = *static_cast<VirtioResource *>(object);
     VirtioResource *&back   = self.scanout_[self.scanout_slot_];
     auto            &stale  = self.scanout_damage_[self.scanout_slot_];
     if (!back || back->desc.width != desc->width || back->desc.height != desc->height ||
@@ -791,6 +881,12 @@ G2DStatus VirglBackend::stop()
     partial_upload_reported_               = false;
     pixels_.reset();
     display_pixels_.reset();
+    free(scaled_framebuffer_);
+    free(source_framebuffer_);
+    scaled_framebuffer_       = nullptr;
+    source_framebuffer_       = nullptr;
+    scaled_framebuffer_bytes_ = 0;
+    source_framebuffer_bytes_ = 0;
     return G2D_OK;
 }
 } // namespace gpu
