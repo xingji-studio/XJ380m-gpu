@@ -116,8 +116,13 @@ G2DStatus VmwareBackend::install()
 
 G2DStatus VmwareBackend::restart()
 {
+    return restart(display_width(), display_height());
+}
+
+G2DStatus VmwareBackend::restart(uint32_t width, uint32_t height)
+{
     if (checked_ || display_installed_) return G2D_BUSY;
-    G2DStatus status = transport_.restart();
+    G2DStatus status = transport_.restart(width, height);
     if (status == G2D_OK) status = guest_.restart(transport_);
     if (status == G2D_OK) status = pixels_.initialize(guest_);
     if (status == G2D_OK) status = self_test();
@@ -333,6 +338,84 @@ G2DStatus VmwareBackend::configure_display(uint32_t width, uint32_t height)
     return width == display_width() && height == display_height() ? G2D_OK : G2D_UNSUPPORTED;
 }
 
+G2DStatus VmwareBackend::present_scaled(SvgaGuestSurface &source, SvgaGuestSurface *&back)
+{
+    const uint64_t source_bytes = uint64_t(source.desc.width) * source.desc.height * 4;
+    const uint64_t target_bytes = uint64_t(display_width()) * display_height() * 4;
+    if (!source_bytes || source_bytes > 64U * 1024 * 1024 || !target_bytes || target_bytes > 64U * 1024 * 1024)
+        return G2D_UNSUPPORTED;
+    if (!source_framebuffer_ || source_framebuffer_bytes_ != source_bytes)
+    {
+        auto *replacement = static_cast<uint8_t *>(malloc(source_bytes));
+        if (!replacement) return G2D_NO_MEMORY;
+        free(source_framebuffer_);
+        source_framebuffer_       = replacement;
+        source_framebuffer_bytes_ = source_bytes;
+    }
+    if (!scaled_framebuffer_ || scaled_framebuffer_bytes_ != target_bytes)
+    {
+        auto *replacement = static_cast<uint8_t *>(malloc(target_bytes));
+        if (!replacement) return G2D_NO_MEMORY;
+        free(scaled_framebuffer_);
+        scaled_framebuffer_       = replacement;
+        scaled_framebuffer_bytes_ = target_bytes;
+    }
+
+    G2DSurfaceDesc source_desc = source.desc;
+    source_desc.stride_bytes   = uint64_t(source.desc.width) * 4;
+    G2DSurfaceView source_view{source_desc, source_framebuffer_, source_bytes, G2D_ACCESS_WRITE};
+    G2DStatus status = guest_.download(&source, {0, 0, source.desc.width, source.desc.height}, source_view);
+    if (status != G2D_OK) return status;
+
+    const bool source_bgra = source.desc.format == G2D_BGRA8888;
+    for (uint32_t y = 0; y < display_height(); ++y)
+    {
+        const uint32_t source_y = uint32_t((uint64_t(y) * source.desc.height) / display_height());
+        const uint8_t *source_row = source_framebuffer_ + uint64_t(source_y) * source_desc.stride_bytes;
+        uint8_t *target_row = scaled_framebuffer_ + uint64_t(y) * display_width() * 4;
+        for (uint32_t x = 0; x < display_width(); ++x)
+        {
+            const uint32_t source_x = uint32_t((uint64_t(x) * source.desc.width) / display_width());
+            const uint8_t *pixel = source_row + uint64_t(source_x) * 4;
+            uint8_t *output = target_row + uint64_t(x) * 4;
+            if (source_bgra)
+            {
+                output[0] = pixel[2];
+                output[1] = pixel[1];
+                output[2] = pixel[0];
+                output[3] = pixel[3];
+            }
+            else
+            {
+                for (unsigned component = 0; component < 4; ++component) output[component] = pixel[component];
+            }
+        }
+    }
+
+    if (!back || back->desc.width != display_width() || back->desc.height != display_height() ||
+        back->desc.format != G2D_RGBA8888)
+    {
+        G2DSurfaceDesc packed{display_width(), display_height(), uint64_t(display_width()) * 4, G2D_RGBA8888,
+                              G2D_ALPHA_OPAQUE};
+        SvgaGuestSurface *replacement = nullptr;
+        status = guest_.create(packed, &replacement, true);
+        if (status != G2D_OK) return status;
+        status = guest_.release(back);
+        if (status != G2D_OK)
+        {
+            guest_.release(replacement);
+            return status;
+        }
+        back = replacement;
+    }
+    G2DSurfaceDesc target_desc{display_width(), display_height(), uint64_t(display_width()) * 4, G2D_RGBA8888,
+                               G2D_ALPHA_OPAQUE};
+    G2DSurfaceView target_view{target_desc, scaled_framebuffer_, target_bytes, G2D_ACCESS_READ};
+    status = guest_.upload(back, target_view);
+    if (status == G2D_OK) status = guest_.present(*back);
+    return status;
+}
+
 G2DStatus VmwareBackend::install_display()
 {
     if (!checked_ || !healthy()) return G2D_DEVICE_LOST;
@@ -360,7 +443,15 @@ G2DStatus VmwareBackend::present_regions(void *context, void *object, const G2DS
     auto &self = *static_cast<VmwareBackend *>(context);
     if (!self.healthy()) return G2D_DEVICE_LOST;
     if (!object || !desc) return G2D_INVALID;
-    if (desc->width != self.display_width() || desc->height != self.display_height()) return G2D_UNSUPPORTED;
+    auto &source = *static_cast<SvgaGuestSurface *>(object);
+    if (source.desc.width != desc->width || source.desc.height != desc->height || source.desc.format != desc->format)
+        return G2D_INVALID;
+    if (desc->width != self.display_width() || desc->height != self.display_height())
+    {
+        G2DStatus status = self.present_scaled(source, self.scanout_[self.scanout_slot_]);
+        if (status == G2D_OK) self.scanout_slot_ ^= 1;
+        return status;
+    }
 #ifdef XJ380_SVGA_TIMING_EXPERIMENT
     const uint64_t present_started = gpu_now_ns();
 #endif
@@ -384,7 +475,6 @@ G2DStatus VmwareBackend::present_regions(void *context, void *object, const G2DS
     }
     copies.add(previous);
 
-    auto &source = *static_cast<SvgaGuestSurface *>(object);
     const G2DDriverOperation op{sizeof(G2DDriverOperation), G2D_OP_BLIT, G2D_COPY_RGBA, back, &source,
                                 damage.regions[0], 0, 0, {}, 0};
 #ifdef XJ380_SVGA_TIMING_EXPERIMENT
@@ -457,6 +547,12 @@ G2DStatus VmwareBackend::stop()
     }
     scanout_slot_   = 0;
     scanout_damage_ = {};
+    free(source_framebuffer_);
+    free(scaled_framebuffer_);
+    source_framebuffer_       = nullptr;
+    scaled_framebuffer_       = nullptr;
+    source_framebuffer_bytes_ = 0;
+    scaled_framebuffer_bytes_ = 0;
     return status;
 }
 } // namespace gpu

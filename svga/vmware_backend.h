@@ -13,6 +13,7 @@ class VmwareBackend {
     // Requires a fully stopped old renderer and a stopped intervening CPU
     // display owner. Rebuilds guest tables, context and exact-pixel self-tests.
     G2DStatus restart();
+    G2DStatus restart(uint32_t width, uint32_t height);
     G2DStatus install();
     G2DStatus install_display();
     G2DStatus configure_display(uint32_t width, uint32_t height);
@@ -35,12 +36,15 @@ class VmwareBackend {
     SvgaGuest         guest_;
     SvgaDxPixel       pixels_;
     SvgaGuestSurface *scratch_[2]{}, *scanout_[2]{};
+    uint8_t           *source_framebuffer_{}, *scaled_framebuffer_{};
+    uint64_t          source_framebuffer_bytes_{}, scaled_framebuffer_bytes_{};
     uint32_t          scanout_slot_{};
     G2DDamage         scanout_damage_{};
     bool              checked_{}, display_installed_{}, peek_mask_checked_{};
     G2DStatus         scratch(uint32_t width, uint32_t height, unsigned slot);
     G2DStatus         encode(const G2DDriverOperation *, uint32_t, G2DDriverFence);
     G2DStatus         self_test();
+    G2DStatus         present_scaled(SvgaGuestSurface &source, SvgaGuestSurface *&back);
     static G2DStatus  query(void *, const G2DCommand *);
     static G2DStatus  create(void *, const G2DSurfaceDesc *, void **);
     static void       release(void *, void *);

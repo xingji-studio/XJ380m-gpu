@@ -22,6 +22,7 @@ class VmwareSvga {
     // Rebind this stopped owner only after the current owner has disabled the
     // same PCI device. This does not reset a live device or retire old handles.
     G2DStatus restart();
+    G2DStatus restart(uint32_t width, uint32_t height);
     G2DStatus create(const G2DSurfaceDesc &desc, SvgaSurface **surface);
     G2DStatus release(SvgaSurface *surface);
     G2DStatus upload(SvgaSurface *surface, const G2DSurfaceView &source);
