@@ -115,7 +115,11 @@ G2DStatus VmwareSvga::start(const GpuPciDevice &pci, uint32_t width, uint32_t he
         height > 8192 || uint64_t(width) * height > 8 * 1024 * 1024)
         return G2D_UNSUPPORTED;
     capabilities_ = read(17);
-    if (width > read(4) || height > read(5)) return G2D_UNSUPPORTED;
+    max_width_    = read(4);
+    max_height_   = read(5);
+    if (!max_width_ || !max_height_ || max_width_ > 16384 || max_height_ > 16384 || width > max_width_ ||
+        height > max_height_)
+        return G2D_UNSUPPORTED;
     if (capabilities_ & kCapIrqMask) write(33, 0);
     G2DStatus status = wait_idle();
     if (status != G2D_OK) return status;
@@ -189,6 +193,8 @@ G2DStatus VmwareSvga::start(const GpuPciDevice &pci, uint32_t width, uint32_t he
         write(52, 0); // SVGA3D_DEVCAP_3D.
         device_3d = read(52);
     }
+    write_serial_fmt("gpu svga: display capability max=%ux%u vram=%u caps=0x%x\n", max_width_, max_height_,
+                     vram_bytes_, capabilities_);
     write_serial_fmt("gpu svga: fifo_registers=%u legacy_hw=%x devcap_3d=%u pitch=%u offset=%u\n", registers,
                      legacy_version, device_3d, pitch_, framebuffer_offset_);
     three_dimensional_ = (capabilities_ & kCap3D) && (fifo_.capabilities() & kFifoFence) &&
@@ -230,9 +236,9 @@ G2DStatus VmwareSvga::restart(uint32_t width, uint32_t height)
 bool VmwareSvga::supports_mode(uint32_t width, uint32_t height) const
 {
     if (!bound_ || !io_base_ || !width || !height || width > 8192 || height > 8192 ||
-        uint64_t(width) * height > 8U * 1024 * 1024)
+        uint64_t(width) * height > 8U * 1024 * 1024 || uint64_t(width) * height * 4U > vram_bytes_)
         return false;
-    return width <= read(4) && height <= read(5);
+    return width <= max_width_ && height <= max_height_;
 }
 
 G2DStatus VmwareSvga::enqueue(const uint32_t *words, uint32_t count)
@@ -474,28 +480,46 @@ G2DStatus VmwareSvga::present(SvgaSurface *surface)
     return execute(command, sizeof(command) / 4);
 }
 
+// Only the display worker reads this comparison buffer. The device sees
+// VRAM, never this heap allocation. Reuse capacity for smaller scanouts.
+G2DStatus VmwareSvga::reserve_shadow(uint32_t width, uint32_t height)
+{
+    const uint64_t bytes = uint64_t(width) * height * sizeof(uint32_t);
+    if (cpu_shadow_ && cpu_shadow_bytes_ >= bytes) return G2D_OK;
+    auto *shadow = static_cast<uint32_t *>(malloc((__SIZE_TYPE__)bytes));
+    if (!shadow) return G2D_NO_MEMORY;
+    free(cpu_shadow_);
+    cpu_shadow_       = shadow;
+    cpu_shadow_bytes_ = bytes;
+    cpu_shadow_valid_ = false;
+    return G2D_OK;
+}
+
+// Keep each desktop pixel at its native size. At either pointer extreme the
+// corresponding edge of the larger desktop is exactly visible.
+static uint32_t viewport_origin(uint32_t position, uint32_t extent, uint32_t visible)
+{
+    if (extent <= visible) return 0;
+    if (position >= extent) position = extent - 1;
+    return uint32_t((uint64_t(position) * (extent - visible) + (extent - 1) / 2) / (extent - 1));
+}
+
 G2DStatus VmwareSvga::present_cpu(const G2DSurfaceView &source, const G2DRect *damage, const DisplayPatch *patch)
 {
     if (!healthy_) return G2D_DEVICE_LOST;
-    const bool scaled = source.desc.width != width_ || source.desc.height != height_;
+    if (source.desc.width < width_ || source.desc.height < height_) return G2D_INVALID;
+    const bool panning = source.desc.width != width_ || source.desc.height != height_;
     if (!source.pixels || !layout(source.desc) || !(source.access & G2D_ACCESS_READ) ||
         source.bytes < source.desc.stride_bytes * (source.desc.height - 1) + uint64_t(source.desc.width) * 4 ||
         pending_fence_ || (patch && !patch->fits(source.desc)))
         return G2D_INVALID;
-    const uint64_t shadow_bytes = uint64_t(width_) * height_ * sizeof(uint32_t);
-    if (!cpu_shadow_ || cpu_shadow_bytes_ != shadow_bytes)
-    {
-        auto *shadow = static_cast<uint32_t *>(malloc((__SIZE_TYPE__)shadow_bytes));
-        if (!shadow) return G2D_NO_MEMORY;
-        // The old shadow remains intentionally unreclaimed: a stopped display
-        // owner may still be observed by a late caller during recovery.
-        cpu_shadow_       = shadow;
-        cpu_shadow_bytes_ = shadow_bytes;
-        cpu_shadow_valid_ = false;
-    }
+    G2DStatus reserved = reserve_shadow(width_, height_);
+    if (reserved != G2D_OK) return reserved;
+    const uint32_t origin_x = viewport_origin(pointer_x_, source.desc.width, width_);
+    const uint32_t origin_y = viewport_origin(pointer_y_, source.desc.height, height_);
 
     uint32_t scan_x1 = 0, scan_y1 = 0, scan_x2 = width_, scan_y2 = height_;
-    if (!scaled && cpu_shadow_valid_ && damage != nullptr)
+    if (!panning && cpu_shadow_valid_ && damage != nullptr)
     {
         if (damage->x < 0 || damage->y < 0 || damage->width == 0 || damage->height == 0 ||
             uint64_t(damage->x) + damage->width > width_ || uint64_t(damage->y) + damage->height > height_)
@@ -519,11 +543,11 @@ G2DStatus VmwareSvga::present_cpu(const G2DSurfaceView &source, const G2DRect *d
     const uint32_t panel_width = patch ? patch->source.desc.width : 0;
     for (uint32_t y = scan_y1; y < scan_y2; ++y)
     {
-        const uint32_t source_y = scaled ? uint32_t((uint64_t(y) * source.desc.height) / height_) : y;
+        const uint32_t source_y = origin_y + y;
         const auto *src = pixels + uint64_t(source_y) * source.desc.stride_bytes;
         const auto *panel = patch ? patch->row(source_y) : nullptr;
         const auto pixel = [&](uint32_t x) {
-            const uint32_t source_x = scaled ? uint32_t((uint64_t(x) * source.desc.width) / width_) : x;
+            const uint32_t source_x = origin_x + x;
             const auto *p = panel && source_x >= panel_x && source_x - panel_x < panel_width
                                 ? panel + uint64_t(source_x - panel_x) * 4
                                 : src + uint64_t(source_x) * 4;

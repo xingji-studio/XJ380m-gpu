@@ -45,6 +45,12 @@ class VmwareSvga {
     G2DStatus quiesce_pending();
     uint32_t  device_capability(uint32_t index) const;
     G2DStatus present(SvgaSurface *surface);
+    G2DStatus reserve_shadow(uint32_t width, uint32_t height);
+    void set_pointer(int x, int y)
+    {
+        pointer_x_ = x < 0 ? 0 : uint32_t(x);
+        pointer_y_ = y < 0 ? 0 : uint32_t(y);
+    }
     G2DStatus present_cpu(const G2DSurfaceView &source, const G2DRect *damage = nullptr,
                           const DisplayPatch *patch = nullptr);
     G2DStatus copy_primary(const G2DRect &source, uint32_t x, uint32_t y);
@@ -74,6 +80,16 @@ class VmwareSvga {
     {
         return height_;
     }
+    // The SVGA adapter advertises this limit independently of the active
+    // primary surface. It is the admission source for runtime mode discovery.
+    uint32_t max_width() const
+    {
+        return max_width_;
+    }
+    uint32_t max_height() const
+    {
+        return max_height_;
+    }
     uint64_t staging_bytes() const
     {
         return staging_bytes_;
@@ -97,8 +113,10 @@ class VmwareSvga {
     volatile uint8_t  *vram_{};
     volatile uint32_t *fifo_mapping_{};
     uint32_t           mapped_fifo_bytes_{}, mapped_vram_bytes_{};
-    uint32_t           capabilities_{}, width_{}, height_{}, pitch_{}, framebuffer_offset_{}, vram_bytes_{};
+    uint32_t           capabilities_{}, max_width_{}, max_height_{}, width_{}, height_{}, pitch_{}, framebuffer_offset_{},
+        vram_bytes_{};
     uint32_t           staging_offset_{}, staging_bytes_{}, next_surface_{}, next_fence_{}, pending_fence_{};
+    uint32_t           pointer_x_{}, pointer_y_{};
     uint32_t          *cpu_shadow_{};
     uint64_t           cpu_shadow_bytes_{};
     uint16_t           io_base_{};

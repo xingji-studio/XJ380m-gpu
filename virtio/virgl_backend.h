@@ -21,8 +21,16 @@ class VirglBackend {
     G2DStatus install_display();
     // Configure before each display registration. Runtime callers restart the
     // backend between generations so scanout resources are never shared.
+    bool supports_mode(uint32_t width, uint32_t height) const
+    {
+        return width && height && width <= 16384 && height <= 16384 && uint64_t(width) * height <= 8U * 1024 * 1024;
+    }
     G2DStatus configure_display(uint32_t width, uint32_t height);
-    uint32_t  display_width() const
+    // Dimensions advertised by GET_DISPLAY_INFO, independent of a later
+    // guest-selected scanout or renderer layout.
+    uint32_t host_width() const { return device_.width(); }
+    uint32_t host_height() const { return device_.height(); }
+    uint32_t display_width() const
     {
         return display_width_;
     }

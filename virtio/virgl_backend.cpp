@@ -378,7 +378,7 @@ G2DStatus VirglBackend::configure_display(uint32_t width, uint32_t height)
 {
     if (!checked_ || !device_.healthy()) return G2D_DEVICE_LOST;
     if (display_installed_ || scanout_[0] || scanout_[1]) return G2D_BUSY;
-    if (!width || !height || width > 16384 || height > 16384 || uint64_t(width) * height > 8U * 1024 * 1024)
+    if (!supports_mode(width, height))
         return G2D_UNSUPPORTED;
     display_width_  = width;
     display_height_ = height;
